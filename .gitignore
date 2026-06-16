@@ -1,0 +1,9 @@
+# Runtime artifacts
+config.json
+dictation.log
+dictation.out.log
+dictation.crash.log
+
+# Python
+__pycache__/
+*.pyc
