@@ -2,7 +2,7 @@
 
 Background **push-to-talk dictation** for Windows. Press a global hotkey, talk,
 and the transcript lands on your clipboard — ready to paste anywhere. Everything
-runs **locally** with [OpenAI Whisper](https://github.com/openai/whisper); your
+runs **locally**; your
 audio never leaves the machine.
 
 ## How it works
