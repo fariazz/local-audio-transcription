@@ -24,6 +24,14 @@ audio never leaves the machine.
 The model is loaded once into GPU memory and kept warm, so short clips transcribe
 almost instantly.
 
+### Recover a lost transcript
+
+Forgot to paste, or copied something else first? The last few transcripts are
+kept as a safety net. Open **Tray → Recent (click to re-copy)** and click one to
+put it back on the clipboard. It keeps the **3 most recent** by default (change
+with `history_size` in `config.json`; set to `0` to disable). They're held in
+memory only — nothing is written to disk, so they clear when you quit the app.
+
 **Default model: NVIDIA Parakeet v3** (`nvidia/parakeet-tdt-0.6b-v3`) — at/near the
 top of Hugging Face's Open ASR Leaderboard (2026): more accurate than Whisper
 large-v3, much faster, multilingual (25 languages, auto-detected), with
@@ -107,6 +115,7 @@ doesn't need it.
 | `input_device`   | Mic: `null` = default, or an index/name substring.             |
 | `auto_hide_ms`   | How long the "Copied" overlay stays up.                        |
 | `initial_prompt` | Words to bias toward (proper nouns/jargon); `""` to disable.   |
+| `history_size`   | Recent transcripts kept for re-copying; `0` disables.          |
 
 Created automatically on first run. Open it quickly from **Tray → Open config.json**.
 

@@ -21,6 +21,8 @@ auto_hide_ms : How long the "Copied" overlay stays visible before hiding.
 initial_prompt: Words/phrases to bias transcription toward — great for proper
                nouns and jargon Whisper's 2022-era training never saw (e.g.
                ``"Zenva, Claude Code, Anthropic"``). ``""`` disables it.
+history_size : How many recent transcripts to keep for re-copying from the tray
+               "Recent" menu. Default ``3``. Set to ``0`` to disable history.
 """
 
 import json
@@ -43,6 +45,7 @@ DEFAULTS = {
     "input_device": None,
     "auto_hide_ms": 1500,
     "initial_prompt": "",
+    "history_size": 3,
 }
 
 

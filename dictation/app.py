@@ -35,6 +35,7 @@ from PIL import Image, ImageDraw
 from pynput import keyboard
 
 from .config import CONFIG_PATH, load_config, save_config
+from .history import History
 from .overlay import Overlay
 from .recorder import Recorder
 from .transcriber import AVAILABLE_MODELS, DEFAULT_MODEL, Transcriber, model_label
@@ -78,6 +79,9 @@ class App:
             language=self.config.get("language", "en"),
             initial_prompt=self.config.get("initial_prompt", ""),
         )
+
+        # Rolling store of recent transcripts, re-copyable from the tray menu.
+        self.history = History(size=self.config.get("history_size", 3))
 
         # Human-readable hotkey hint shown on the recording overlay.
         self._recording_hint = self._build_hint()
@@ -168,6 +172,8 @@ class App:
     def _finish_transcription(self, text: str) -> None:
         if text:
             pyperclip.copy(text)
+            self.history.add(text)
+            self.icon.update_menu()  # refresh the "Recent" submenu
             preview = text if len(text) <= 60 else text[:57] + "…"
             self.overlay.show_copied(preview)
             log.info("copied %d chars to clipboard", len(text))
@@ -226,18 +232,59 @@ class App:
                 radio=True,
             )
 
-        menu = pystray.Menu(
+        items = [
             pystray.MenuItem(lambda item: f"Model: {model_label(self.transcriber.model_name)}",
                              None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Model", pystray.Menu(*[model_item(mid, label)
                                                      for mid, label in AVAILABLE_MODELS])),
+        ]
+        if self.history.size > 0:
+            items.append(pystray.MenuItem("Recent (click to re-copy)",
+                                          self._build_recent_menu()))
+        items += [
             pystray.MenuItem("Open config.json", lambda icon, item: self._open_config()),
             pystray.MenuItem("Open log", lambda icon, item: self._open_log()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", lambda icon, item: self.quit()),
-        )
-        return pystray.Icon("local-dictation", image, "Local Dictation", menu)
+        ]
+        return pystray.Icon("local-dictation", image, "Local Dictation", pystray.Menu(*items))
+
+    # ----- recent transcripts -----------------------------------------------
+    def _build_recent_menu(self) -> pystray.Menu:
+        """Fixed slots whose text/visibility track ``self.history`` live.
+
+        pystray re-reads item ``text``/``visible`` callables on ``update_menu()``,
+        so we never rebuild the Menu object — one slot per history position, each
+        hidden until that position is filled.
+        """
+        def slot(i: int) -> pystray.MenuItem:
+            # Each call to slot() binds its own ``i`` via closure, so the lambdas
+            # need no default-arg trick — and pystray rejects action callables
+            # whose arg count (including defaults) exceeds 2.
+            return pystray.MenuItem(
+                lambda item: self._recent_label(i),
+                lambda icon, item: self._copy_recent(i),
+                visible=lambda item: i < len(self.history.items()),
+            )
+
+        empty = pystray.MenuItem("(none yet)", None, enabled=False,
+                                 visible=lambda item: not self.history.items())
+        return pystray.Menu(empty, *[slot(i) for i in range(self.history.size)])
+
+    def _recent_label(self, i: int) -> str:
+        items = self.history.items()
+        if i >= len(items):
+            return ""
+        text = " ".join(items[i].split())  # collapse newlines for a one-line label
+        preview = text if len(text) <= 50 else text[:47] + "…"
+        return f"{i + 1}. {preview}"
+
+    def _copy_recent(self, i: int) -> None:
+        items = self.history.items()
+        if i < len(items):
+            pyperclip.copy(items[i])
+            log.info("re-copied recent transcript #%d to clipboard", i + 1)
 
     @staticmethod
     def _make_icon_image() -> Image.Image:

@@ -19,6 +19,7 @@ zva-local-dictation/
 │   ├── recorder.py      # sounddevice mic capture -> numpy float32 @16kHz
 │   ├── transcriber.py   # Whisper model load/switch/transcribe/prewarm
 │   ├── overlay.py       # tkinter always-on-top status window
+│   ├── history.py       # rolling in-memory store of the last N transcripts
 │   └── app.py           # tray icon + hotkey + state machine (entry point)
 ├── run.pyw              # windowless launcher (pythonw); redirects streams; used at startup
 ├── requirements.txt
@@ -82,6 +83,11 @@ If you add UI updates from any non-main thread, route them through `_post`.
   `(model_id, label)` tuples shown in the tray menu; `model_label(id)` maps id →
   friendly label; `DEFAULT_MODEL` is the Parakeet id. Both backends consume the
   same 16 kHz mono float32 array from `recorder.py`.
+- **history.py** — `History(size)` is a capped, newest-first list of transcripts
+  held **in memory only** (never written to disk; lost on exit). `add(text)`
+  prepends and drops the oldest beyond `size` (dedups an identical newest);
+  `items()` returns a copy. A safety net for lost clipboard text, not a
+  searchable log. `size=0` disables it.
 - **overlay.py** — `Overlay(root)` makes a hidden borderless `Toplevel`. Methods
   `show_recording/show_transcribing/show_loading/show_copied/show_error/hide`
   and `set_level`. Binds `<Return>`→`on_done`, `<Escape>`→`on_cancel` (callbacks
@@ -128,6 +134,13 @@ If you add UI updates from any non-main thread, route them through `_post`.
   PowerShell startup scripts. Core logic is cross-platform but not targeted.
 - **Pre-warm on startup** is intentional: without it the first real
   transcription pays a one-off CUDA warm-up (~1-2 s).
+- **Recent-transcripts safety net.** Each successful transcript is pushed to
+  `history.py` (default 3, `history_size` in config) and appears under the tray
+  "Recent (click to re-copy)" submenu — for when you forget to paste or clobber
+  the clipboard. The submenu uses fixed slots whose `text`/`visible` callables
+  read `self.history` live; `App._finish_transcription` calls `icon.update_menu()`
+  so it refreshes without rebuilding the `Menu`. In-memory only (nothing hits
+  disk), and deliberately not a full log.
 
 ## Common changes
 

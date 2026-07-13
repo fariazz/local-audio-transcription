@@ -11,6 +11,7 @@ config       : load/save the JSON config (model, hotkey, language, ...).
 recorder     : capture microphone audio into a numpy array via sounddevice.
 transcriber  : load/keep-warm a Whisper model and transcribe audio.
 overlay      : the small always-on-top status window (tkinter).
+history      : rolling store of the last N transcripts (re-copy from the tray).
 app          : wires everything together (tray icon, hotkey, state machine).
 
 Entry point
