@@ -10,6 +10,7 @@ cross-thread calls through a queue that is drained on the main thread.
 """
 
 import logging
+import sys
 import tkinter as tk
 
 log = logging.getLogger(__name__)
@@ -39,6 +40,15 @@ class Overlay:
         self.win.attributes("-topmost", True)    # stay above other windows
         self.win.attributes("-alpha", 0.93)      # slight transparency
         self.win.configure(bg=_BG)
+        self.win.configure(takefocus=False)
+        # X11 can reset the initial geometry while mapping a new window. Place
+        # it again after that event, once the window has its final dimensions.
+        self.win.bind("<Map>", lambda event: self.win.after_idle(self._center_bottom)
+                      if event.widget is self.win else None)
+        if sys.platform.startswith("linux"):
+            # Cinnamon treats notification windows as passive, without adding
+            # them to the taskbar or activating them when they are mapped.
+            self.win.attributes("-type", "notification")
 
         pad = tk.Frame(self.win, bg=_BG, padx=18, pady=14)
         pad.pack()
@@ -50,7 +60,7 @@ class Overlay:
         self._dot_id = self._dot.create_oval(2, 2, 12, 12, fill=_COLOR_RECORDING, outline="")
         self._dot.pack(side="left", padx=(0, 10))
         self._status = tk.Label(top, text="", bg=_BG, fg=_FG,
-                                font=("Segoe UI", 14, "bold"))
+                                font=("DejaVu Sans" if sys.platform.startswith("linux") else "Segoe UI", 14, "bold"))
         self._status.pack(side="left")
 
         # Live microphone level bar (only meaningful while recording).
@@ -62,7 +72,7 @@ class Overlay:
 
         # Hint / preview line under the bar.
         self._hint = tk.Label(pad, text="", bg=_BG, fg=_FG_DIM,
-                              font=("Segoe UI", 9))
+                              font=("DejaVu Sans" if sys.platform.startswith("linux") else "Segoe UI", 9))
         self._hint.pack()
 
         # The overlay must NEVER take keyboard focus: the user keeps working in
@@ -74,8 +84,22 @@ class Overlay:
         self._make_noactivate()
 
     def _make_noactivate(self) -> None:
-        """Apply the Windows no-activate / tool-window extended styles."""
+        """Tell the window manager that this window never accepts focus."""
         try:
+            if sys.platform.startswith("linux"):
+                from Xlib import Xutil, display
+
+                self.win.update_idletasks()
+                connection = display.Display()
+                try:
+                    window = connection.create_resource_object("window", self.win.winfo_id())
+                    window.query_tree().parent.set_wm_hints(flags=Xutil.InputHint, input=0)
+                    connection.sync()
+                finally:
+                    connection.close()
+                return
+            if sys.platform != "win32":
+                return
             import ctypes
 
             GWL_EXSTYLE = -20
@@ -121,7 +145,7 @@ class Overlay:
     def show_transcribing(self) -> None:
         self._dot.itemconfig(self._dot_id, fill=_COLOR_BUSY)
         self._status.config(text="Transcribing…")
-        self._hint.config(text="running Whisper locally")
+        self._hint.config(text="transcribing locally on this computer")
         self._bar.pack_forget()
         self._show()
 

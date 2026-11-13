@@ -7,3 +7,5 @@ dictation.crash.log
 # Python
 __pycache__/
 *.pyc
+.venv/
+.linux/

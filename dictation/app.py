@@ -17,19 +17,25 @@ calls entirely.
 
 STATE MACHINE (toggle recording)
 --------------------------------
-    IDLE --hotkey--> RECORDING --Enter/hotkey--> TRANSCRIBING --done--> IDLE
-                         \--Esc--> IDLE (cancelled)
+    IDLE --hotkey--> RECORDING --hotkey--> TRANSCRIBING --done--> IDLE
+                         \--cancel hotkey--> IDLE (cancelled)
 """
 
 import logging
 import os
 import queue
+import signal
 import sys
+import subprocess
 import threading
 import tkinter as tk
 from pathlib import Path
 
 import pyperclip
+# The Xorg pystray fallback has no menus. Cinnamon supports AppIndicator,
+# including the Ayatana implementation shipped by Linux Mint.
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("PYSTRAY_BACKEND", "appindicator")
 import pystray
 from PIL import Image, ImageDraw
 from pynput import keyboard
@@ -65,7 +71,9 @@ class App:
 
     def __init__(self):
         self.config = load_config()
-        self.state = IDLE
+        self.state = LOADING
+        self._closing = False
+        self._hide_after = None
 
         # tkinter root stays hidden; only the overlay Toplevel is shown.
         self.root = tk.Tk()
@@ -74,11 +82,8 @@ class App:
         self.overlay = Overlay(self.root)
 
         self.recorder = Recorder(device=self.config.get("input_device"))
-        self.transcriber = Transcriber(
-            model_name=self.config.get("model", DEFAULT_MODEL),
-            language=self.config.get("language", "en"),
-            initial_prompt=self.config.get("initial_prompt", ""),
-        )
+        self.transcriber = None
+        self._model_name = self.config.get("model", DEFAULT_MODEL)
 
         # Rolling store of recent transcripts, re-copyable from the tray menu.
         self.history = History(size=self.config.get("history_size", 3))
@@ -120,18 +125,36 @@ class App:
             pass
         except Exception:  # noqa: BLE001 - a bad callback must not kill the loop
             log.exception("error in UI callback")
-        self.root.after(20, self._drain_ui_queue)
+        if not self._closing:
+            self.root.after(20, self._drain_ui_queue)
+
+    def _cancel_hide(self) -> None:
+        if self._hide_after is not None:
+            self.root.after_cancel(self._hide_after)
+            self._hide_after = None
+
+    def _schedule_hide(self, delay: int) -> None:
+        self._cancel_hide()
+        self._hide_after = self.root.after(delay, self._hide_overlay)
+
+    def _hide_overlay(self) -> None:
+        self._hide_after = None
+        self.overlay.hide()
 
     # ----- state machine -----------------------------------------------------
     def toggle(self) -> None:
         """Hotkey action: start recording, or stop+transcribe if recording."""
         if self.state == IDLE:
-            self.start_recording()
+            if self.transcriber is None:
+                self.switch_model(self._model_name)
+            else:
+                self.start_recording()
         elif self.state == RECORDING:
             self.stop_and_transcribe()
         # In TRANSCRIBING / LOADING the hotkey is intentionally ignored.
 
     def start_recording(self) -> None:
+        self._cancel_hide()
         self.state = RECORDING
         try:
             self.recorder.start()
@@ -139,7 +162,7 @@ class App:
             log.exception("could not start recording")
             self.state = IDLE
             self.overlay.show_error(f"Mic error: {exc}")
-            self.root.after(self.config["auto_hide_ms"], self.overlay.hide)
+            self._schedule_hide(self.config["auto_hide_ms"])
             return
         self.overlay.show_recording(self._recording_hint)
         self._pump_level()
@@ -155,7 +178,12 @@ class App:
         if self.state != RECORDING:
             return
         self.state = TRANSCRIBING
-        audio = self.recorder.stop()
+        try:
+            audio = self.recorder.stop()
+        except Exception as exc:
+            log.exception("could not stop recording")
+            self._finish_error(f"Mic error: {exc}")
+            return
         self.overlay.show_transcribing()
 
         def work():
@@ -163,7 +191,7 @@ class App:
                 text = self.transcriber.transcribe(audio)
             except Exception as exc:  # noqa: BLE001
                 log.exception("transcription failed")
-                self._post(lambda: self._finish_error(f"Transcription failed: {exc}"))
+                self._post(lambda error=str(exc): self._finish_error(f"Transcription failed: {error}"))
                 return
             self._post(lambda: self._finish_transcription(text))
 
@@ -171,27 +199,37 @@ class App:
 
     def _finish_transcription(self, text: str) -> None:
         if text:
-            pyperclip.copy(text)
             self.history.add(text)
             self.icon.update_menu()  # refresh the "Recent" submenu
+            try:
+                pyperclip.copy(text)
+            except Exception as exc:
+                log.exception("clipboard copy failed")
+                self._finish_error(f"Clipboard failed; recover text from Recent: {exc}")
+                return
             preview = text if len(text) <= 60 else text[:57] + "…"
             self.overlay.show_copied(preview)
             log.info("copied %d chars to clipboard", len(text))
         else:
             self.overlay.show_copied("(no speech detected)")
         self.state = IDLE
-        self.root.after(self.config["auto_hide_ms"], self.overlay.hide)
+        self._schedule_hide(self.config["auto_hide_ms"])
 
     def _finish_error(self, message: str) -> None:
         self.overlay.show_error(message)
         self.state = IDLE
-        self.root.after(max(self.config["auto_hide_ms"], 3000), self.overlay.hide)
+        self._schedule_hide(max(self.config["auto_hide_ms"], 3000))
 
     def cancel(self) -> None:
-        """Esc while recording: stop and discard, copy nothing."""
+        """Cancel hotkey: stop and discard, copy nothing."""
         if self.state != RECORDING:
             return
-        self.recorder.stop()
+        try:
+            self.recorder.stop()
+        except Exception as exc:
+            log.exception("could not cancel recording")
+            self._finish_error(f"Mic error: {exc}")
+            return
         self.state = IDLE
         self.overlay.hide()
         log.info("recording cancelled")
@@ -199,26 +237,48 @@ class App:
     # ----- model switching ---------------------------------------------------
     def switch_model(self, name: str) -> None:
         """Tray-menu action: load a different model in the background."""
-        if name == self.transcriber.model_name or self.state in (RECORDING, TRANSCRIBING, LOADING):
+        if name == self._model_name and self.transcriber is not None:
             return
+        if self.state != IDLE:
+            return
+        self._cancel_hide()
         self.state = LOADING
-        self._post(lambda: self.overlay.show_loading(name))
+        self.overlay.show_loading(model_label(name))
 
         def work():
             try:
-                self.transcriber.switch_model(name)
-                self.config["model"] = name
-                save_config(self.config)
+                if self.transcriber is None:
+                    self.transcriber = Transcriber(name, self.config.get("language"),
+                                                   self.config.get("initial_prompt", ""))
+                else:
+                    self.transcriber.switch_model(name)
             except Exception as exc:  # noqa: BLE001
                 log.exception("model switch failed")
-                self._post(lambda: self._finish_error(f"Could not load {name}: {exc}"))
-                self.state = IDLE
+                self._post(lambda error=str(exc): self._finish_error(f"Could not load {name}: {error}"))
                 return
-            self.state = IDLE
-            self._post(self.overlay.hide)
-            self.icon.update_menu()  # refresh the radio check-mark
+            self._post(lambda: self._model_ready(name))
 
         threading.Thread(target=work, daemon=True, name="switch-model").start()
+
+    def _model_ready(self, name: str) -> None:
+        self._model_name = name
+        self.config["model"] = name
+        save_config(self.config)
+        self.state = IDLE
+        self.overlay.hide()
+        self.icon.update_menu()
+        log.info("ready — press %s to dictate", self.config["hotkey"])
+
+    def _load_initial_model(self) -> None:
+        try:
+            self.transcriber = Transcriber(self._model_name, self.config.get("language"),
+                                           self.config.get("initial_prompt", ""))
+            self.transcriber.prewarm()
+        except Exception as exc:
+            log.exception("model startup failed")
+            self._post(lambda error=str(exc): self._finish_error(f"Model failed to load: {error}"))
+            return
+        self._post(lambda: self._model_ready(self._model_name))
 
     # ----- tray icon ---------------------------------------------------------
     def _build_tray_icon(self) -> pystray.Icon:
@@ -227,14 +287,16 @@ class App:
         def model_item(mid: str, label: str) -> pystray.MenuItem:
             return pystray.MenuItem(
                 label,
-                lambda icon, item: self.switch_model(mid),
-                checked=lambda item, m=mid: self.transcriber.model_name == m,
+                lambda icon, item: self._post(lambda: self.switch_model(mid)),
+                checked=lambda item, m=mid: self._model_name == m,
                 radio=True,
             )
 
         items = [
-            pystray.MenuItem(lambda item: f"Model: {model_label(self.transcriber.model_name)}",
+            pystray.MenuItem(lambda item: f"Model: {model_label(self._model_name)}",
                              None, enabled=False),
+            pystray.MenuItem("Start / finish dictation", lambda icon, item: self._post(self.toggle)),
+            pystray.MenuItem("Cancel recording", lambda icon, item: self._post(self.cancel)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Model", pystray.Menu(*[model_item(mid, label)
                                                      for mid, label in AVAILABLE_MODELS])),
@@ -246,7 +308,7 @@ class App:
             pystray.MenuItem("Open config.json", lambda icon, item: self._open_config()),
             pystray.MenuItem("Open log", lambda icon, item: self._open_log()),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Quit", lambda icon, item: self.quit()),
+            pystray.MenuItem("Quit", lambda icon, item: self._post(self.quit)),
         ]
         return pystray.Icon("local-dictation", image, "Local Dictation", pystray.Menu(*items))
 
@@ -264,7 +326,7 @@ class App:
             # whose arg count (including defaults) exceeds 2.
             return pystray.MenuItem(
                 lambda item: self._recent_label(i),
-                lambda icon, item: self._copy_recent(i),
+                lambda icon, item: self._post(lambda: self._copy_recent(i)),
                 visible=lambda item: i < len(self.history.items()),
             )
 
@@ -283,7 +345,12 @@ class App:
     def _copy_recent(self, i: int) -> None:
         items = self.history.items()
         if i < len(items):
-            pyperclip.copy(items[i])
+            try:
+                pyperclip.copy(items[i])
+            except Exception as exc:
+                log.exception("clipboard re-copy failed")
+                self._finish_error(f"Clipboard failed: {exc}")
+                return
             log.info("re-copied recent transcript #%d to clipboard", i + 1)
 
     @staticmethod
@@ -298,22 +365,38 @@ class App:
         return img
 
     def _open_config(self) -> None:
-        os.startfile(CONFIG_PATH)  # type: ignore[attr-defined]  # Windows-only
+        self._open_file(CONFIG_PATH)
 
     def _open_log(self) -> None:
-        os.startfile(LOG_PATH)  # type: ignore[attr-defined]  # Windows-only
+        self._open_file(LOG_PATH)
+
+    @staticmethod
+    def _open_file(path: Path) -> None:
+        if sys.platform == "win32":
+            os.startfile(path)
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
 
     # ----- lifecycle ---------------------------------------------------------
     def quit(self) -> None:
+        if self._closing:
+            return
         log.info("quitting")
+        self._closing = True
+        self._cancel_hide()
         try:
+            if self.state == RECORDING:
+                self.recorder.stop()
             if self.hotkey_listener:
                 self.hotkey_listener.stop()
         finally:
             self.icon.stop()
-            self._post(self.root.destroy)
+            self.root.destroy()
 
     def run(self) -> None:
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, lambda *_: self._post(self.quit))
+            signal.signal(signal.SIGINT, lambda *_: self._post(self.quit))
         # Global hotkey listener (its own thread). Marshals to the main thread.
         hotkey = self.config.get("hotkey", "<ctrl>+<alt>+<space>")
         cancel_hotkey = self.config.get("cancel_hotkey", "")
@@ -328,15 +411,33 @@ class App:
         threading.Thread(target=self.icon.run, daemon=True, name="tray").start()
 
         # Pre-warm the model so the first transcription is fast.
-        threading.Thread(target=self.transcriber.prewarm, daemon=True, name="prewarm").start()
+        self.overlay.show_loading(model_label(self._model_name))
+        threading.Thread(target=self._load_initial_model, daemon=True, name="load-model").start()
 
         # Start the UI-queue drainer, then enter the tk event loop.
         self.root.after(20, self._drain_ui_queue)
-        log.info("ready — press %s to dictate", hotkey)
+        log.info("loading model; hotkeys registered")
         self.root.mainloop()
 
 
 def main() -> None:
+    # A desktop launcher and login autostart can run at the same time. Keep a
+    # per-user lock open for the whole process to prevent duplicate listeners.
+    instance_lock = None
+    if sys.platform.startswith("linux"):
+        import fcntl
+        runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/local-dictation-{os.getuid()}"))
+        runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+        instance_lock = open(runtime / "local-dictation.lock", "a+")
+        try:
+            fcntl.flock(instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Local Dictation is already running.")
+            return
+        instance_lock.seek(0)
+        instance_lock.truncate()
+        instance_lock.write(str(os.getpid()))
+        instance_lock.flush()
     _setup_logging()
     log.info("=== Local Dictation starting (v%s) ===", __import__("dictation").__version__)
     try:

@@ -7,7 +7,7 @@ defaults, so upgrades that add new settings keep working.
 
 Settings
 --------
-model        : Whisper model name. Default ``"base.en"``. Other useful values:
+model        : Model ID. Default ``"nvidia/parakeet-tdt-0.6b-v3"``. Fallbacks:
                ``"small.en"``, ``"medium"``, ``"large-v3"``. ``*.en`` models are
                English-only and faster; the others are multilingual.
 hotkey       : Global hotkey to start/stop recording (pynput notation), e.g.

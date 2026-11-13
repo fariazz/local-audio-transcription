@@ -1,16 +1,12 @@
 # Local Dictation dependencies.
 #
-# NOTE on torch: openai-whisper depends on torch. A CUDA-enabled torch build is
-# already installed on this machine (torch 2.10 + cu126), so a plain
-# `pip install` here will NOT replace it. If you ever set this up on a fresh
-# machine and want GPU acceleration, install the CUDA torch build FIRST from
-# https://pytorch.org/get-started/locally/ before installing the rest, e.g.:
-#   pip install torch --index-url https://download.pytorch.org/whl/cu126
+# Install a CUDA torch build FIRST for GPU acceleration on a fresh machine.
+# Linux Mint / RTX 4090: see setup-linux.sh (CUDA 12.8 wheels).
 
 # --- Parakeet backend (default engine) ---
 # NVIDIA Parakeet v3 runs through the transformers ASR pipeline. Parakeet support
 # requires transformers >= 5, and its feature extractor needs librosa.
-transformers>=5     # Parakeet (nvidia/parakeet-tdt-0.6b-v3) + ASR pipeline
+transformers>=5,<6  # Parakeet (nvidia/parakeet-tdt-0.6b-v3) + ASR pipeline
 librosa             # audio feature extraction for Parakeet
 
 # --- Whisper backend (fallback engine) ---

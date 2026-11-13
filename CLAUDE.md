@@ -5,7 +5,7 @@ For end-user install/run instructions see `README.md`.
 
 ## What this is
 
-A single resident Windows process that turns speech into clipboard text on
+A single resident Linux (Cinnamon/X11) or Windows process that turns speech into clipboard text on
 demand. Press a global hotkey → record mic → transcribe locally with Whisper →
 copy to clipboard. Offline, GPU-accelerated when available.
 
@@ -25,6 +25,9 @@ zva-local-dictation/
 ├── requirements.txt
 ├── install-startup.ps1  # Startup-folder shortcut (+ launches app)
 ├── uninstall-startup.ps1
+├── setup-linux.sh       # private Linux dependencies + CUDA + model download
+├── run-linux.sh         # Linux environment + launcher
+├── install-startup.py   # Linux application-menu and login-startup entries
 ├── config.json          # created on first run (gitignored)
 ├── dictation.log        # runtime log (logging module)
 ├── dictation.out.log    # raw stdout/stderr under pythonw (runtime)
@@ -38,9 +41,11 @@ zva-local-dictation/
 1. `run.pyw` (or `python -m dictation.app`) calls `dictation.app.main()`.
 2. `main()` sets up file logging, constructs `App`, and calls `App.run()`.
 3. `App.run()` starts three background threads — hotkey listener, tray icon,
-   model pre-warm — then enters the tkinter `mainloop()` on the main thread.
+   model load/pre-warm — then enters the tkinter `mainloop()` on the main thread.
+   Initial state is `LOADING`; the model becomes available in the worker, then
+   `_model_ready` transitions to `IDLE` on the UI thread.
 4. Hotkey toggles the state machine: `IDLE → RECORDING → TRANSCRIBING → IDLE`.
-   `Esc` cancels from `RECORDING`. The tray "Model" menu drives a `LOADING`
+   `Ctrl+Alt+X` cancels from `RECORDING`. The tray "Model" menu drives a `LOADING`
    transition.
 
 ## Threading model (read before touching `app.py`)
@@ -59,8 +64,8 @@ libraries each spawn their own thread, so the single invariant is:
     `Toplevel` is ever shown).
   - **hotkey** — `pynput.keyboard.GlobalHotKeys`; its callback only calls
     `_post(self.toggle)`.
-  - **tray** — `pystray` icon/menu; menu callbacks call `App` methods that
-    themselves `_post` any UI work.
+  - **tray** — `pystray` icon/menu; callbacks queue state-changing actions with
+    `_post` before calling `App` methods.
   - **worker** — short-lived threads for transcription and model switching, so
     the UI never blocks. Whisper releases the GIL during compute.
 
@@ -90,8 +95,7 @@ If you add UI updates from any non-main thread, route them through `_post`.
   searchable log. `size=0` disables it.
 - **overlay.py** — `Overlay(root)` makes a hidden borderless `Toplevel`. Methods
   `show_recording/show_transcribing/show_loading/show_copied/show_error/hide`
-  and `set_level`. Binds `<Return>`→`on_done`, `<Escape>`→`on_cancel` (callbacks
-  set by `app.py`).
+  and `set_level`. It never accepts focus or binds recording-control keys.
 - **app.py** — `App` ties it together. State machine methods: `toggle`,
   `start_recording`, `stop_and_transcribe`, `cancel`, `switch_model`. Tray menu
   built in `_build_tray_icon`. Logging to `dictation.log` via `_setup_logging`.
@@ -126,12 +130,24 @@ If you add UI updates from any non-main thread, route them through `_post`.
   by Windows; Win+<key> combos are largely reserved. The hotkey is configurable.
 - **No temp files.** Audio goes straight from sounddevice to a numpy array to
   Whisper.
-- **English-first.** Default model `base.en` and `language="en"`. Switching to a
-  multilingual model still forces English unless you set `language` to `null` or
-  another code in `config.json`.
+- **Language.** Default Parakeet v3 auto-detects language. `language="en"` only
+  applies to the Whisper fallback; set it to `null` for Whisper auto-detection.
 - **GUI is tkinter** (stdlib) to avoid a heavy Qt dependency for a tiny overlay.
-- **Windows-only bits:** `os.startfile` (open config/log), `pythonw`, and the
-  PowerShell startup scripts. Core logic is cross-platform but not targeted.
+- **Linux desktop integration:** `run-linux.sh` exposes private Tk/xclip packages
+  from `.linux/local`, selects pystray's AppIndicator backend (the Xorg fallback
+  has no menus), and uses `.venv` with system GTK bindings. `setup-linux.sh`
+  bootstraps this without sudo. `install-startup.py` installs XDG menu/autostart
+  entries. `main()` holds a per-user flock to prevent duplicate listeners and
+  handles SIGTERM/SIGINT through the UI queue. X11 is required for pynput.
+- **Linux overlay:** EWMH notification type plus X11 `WM_HINTS InputHint=False`
+  keep the overlay passive. No focus calls or overlay keyboard bindings.
+- **Platform-specific file opening:** `os.startfile` on Windows, `xdg-open` on
+  Linux. Windows `pythonw` and PowerShell startup scripts remain available.
+- **UI transitions:** tray actions queue model/recording/re-copy/quit work to the
+  Tk thread. Model loading and switching run in workers, with completion posted
+  back to Tk. Delayed overlay hides are cancelled when a new interaction starts.
+  Capture exception text in lambda defaults: Python clears `except ... as exc`
+  bindings before queued callbacks run. Clipboard failures preserve Recent history.
 - **Pre-warm on startup** is intentional: without it the first real
   transcription pays a one-off CUDA warm-up (~1-2 s).
 - **Recent-transcripts safety net.** Each successful transcript is pushed to
@@ -173,8 +189,8 @@ python -c "import dictation.app, sounddevice as sd; print(sd.query_devices(kind=
 python -c "import numpy as np; from dictation.transcriber import Transcriber; t=Transcriber('base.en','en'); print(repr(t.transcribe((np.random.randn(16000)*0.001).astype('float32'))))"
 ```
 
-Full end-to-end requires a desktop session: launch, press the hotkey in Notepad,
-speak, press Enter, paste. Check `dictation.log` if anything misbehaves.
+Full end-to-end requires a desktop session: launch, press Ctrl+Alt+Space,
+speak, press Ctrl+Alt+Space again, paste. Ctrl+Alt+X cancels. Check `dictation.log` if anything misbehaves.
 
 ## Gotchas
 
@@ -189,3 +205,16 @@ speak, press Enter, paste. Check `dictation.log` if anything misbehaves.
   the hotkey doubles as the stop action.
 - Some other app grabbing the same global hotkey will silently win — change it.
 - `fp16=True` is only passed on CUDA; CPU uses fp32 automatically.
+
+## Linux validation
+
+Validated on Linux Mint 22.3 Cinnamon/X11, Python 3.12.3, RTX 4090 Laptop GPU,
+PyTorch 2.11.0+cu128, and transformers 5.22.2. A desktop smoke run covered offline
+CUDA model loading, real microphone capture, both XTest-driven shortcuts,
+focus/position, speech-fixture transcription to clipboard, history re-copy,
+clipboard and worker failures, and stale overlay timers (13 checks passed).
+
+Use `./run-linux.sh` for the live desktop process. Check `dictation.log` for the
+selected CUDA device, successful model warm-up, recording, and clipboard events.
+`python3 install-startup.py --no-launch` installs desktop entries without opening
+another instance. Runtime artifacts (`.venv`, `.linux`, config and logs) are ignored.
